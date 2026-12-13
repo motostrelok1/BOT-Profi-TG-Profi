@@ -1,18 +1,25 @@
 // ==UserScript==
 // @name         Profi Inspector
 // @namespace    https://github.com/motostrelok1/BOT-Profi-TG-Profi
-// @version      0.1.0
+// @version      0.2.0
 // @description  Local read-only structural diagnostics
 // @match        https://profi.ru/*
 // @match        https://*.profi.ru/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @noframes
 // ==/UserScript==
 (() => {
   'use strict';
   const LIMIT = 2000;
-  const events = [];
+  const saved = GM_getValue('inspector-v2', {});
+  const events = Array.isArray(saved.events) ? saved.events.slice(-LIMIT) : [];
+  const picks = saved.picks && typeof saved.picks === 'object' ? saved.picks : {};
+  const session = Date.now();
+  let dropped = Number(saved.dropped)||0, dirty=false, overlay, feedback, select, pending=null;
+  function persist(){ if(!dirty)return; try{GM_setValue('inspector-v2',{events,picks,dropped});dirty=false;}catch{if(feedback)feedback.textContent='Ошибка сохранения';} }
+  setInterval(persist,2000); window.addEventListener('pagehide',persist);
   let host, status, observer, perf, timer, picking = null, running = false;
   let lastTick = performance.now();
   const labels = ['conversation-list','conversation-row','conversation-id','history','incoming-message','outgoing-message','message-input','send-control','attachment','order-status','section','pagination'];
@@ -28,15 +35,17 @@
       for (let s = n.previousElementSibling; s; s = s.previousElementSibling) index++;
       path.unshift({tag:tag(n),index});
     }
-    return {tag:tag(el),role:role(el),path,childCount:el.childElementCount,
+    const ancestors=[]; for(let n=el;n&&ancestors.length<6;n=n.parentElement){ancestors.push({tag:tag(n),role:role(n),classCount:n.classList.length,attributeKinds:Array.from(n.attributes).map(a=>['class','id','role','style','href','type','contenteditable','aria-label','aria-selected','aria-expanded','data-testid','data-test','data-qa'].includes(a.name)?a.name:a.name.startsWith('data-')?'data-*':'other'),children:n.childElementCount});}
+    const selector=path.map(p=> (p.tag==='other'?'*':p.tag)+':nth-child('+p.index+')').join(' > ');
+    return {tag:tag(el),role:role(el),path,selector,ancestors,childCount:el.childElementCount,
       flags:{id:el.hasAttribute('id'),href:el.hasAttribute('href'),dataAttributes:Array.from(el.attributes).filter(a=>a.name.startsWith('data-')).length,editable:el.isContentEditable,disabled:el.hasAttribute('disabled'),ariaLabel:el.hasAttribute('aria-label')}};
   }
   function record(kind, data = {}) {
-    if (events.length >= LIMIT) events.shift();
-    events.push({t:Math.round(performance.now()),kind,...data});
-    if(status) status.textContent = (running?'Recording':'Stopped')+' | '+events.length+' events';
+    if (events.length >= LIMIT) {events.shift();dropped++;}
+    dirty=true; events.push({session,t:Math.round(performance.now()),kind,...data});
+    if(status) status.textContent = (running?'Запись':'Остановлено')+' | '+events.length+' событий';
   }
-  function own(n) { return n === host || (host && host.contains(n)); }
+  function own(n) { return n === overlay || n === host || (host && host.contains(n)); }
   function snapshot() {
     const counts = {};
     let scanned=0;
@@ -52,10 +61,12 @@
     const allowed=new Set(['fetch','xmlhttprequest','script','img','css','link','other','audio','video','iframe','beacon']);
     for(const e of entries) {
       // Resource names, query strings, headers and bodies are deliberately omitted.
-      record('resource',{initiator:allowed.has(e.initiatorType)?e.initiatorType:'other',start:Math.round(e.startTime),duration:Math.round(e.duration),status:Number.isInteger(e.responseStatus)?e.responseStatus:null});
+      let scope='unknown',depth=null;try{const u=new URL(e.name);scope=u.origin===location.origin?'same-origin':'external';depth=u.pathname.split('/').filter(Boolean).length;}catch{} record('resource',{scope,depth,initiator:allowed.has(e.initiatorType)?e.initiatorType:'other',start:Math.round(e.startTime),duration:Math.round(e.duration),status:Number.isInteger(e.responseStatus)?e.responseStatus:null});
     }
   }
   function visibility(){record('visibility',{state:document.visibilityState});}
+  let totals={added:0,removed:0,attributes:0,characters:0};
+  function flush(){if(Object.values(totals).some(Boolean))record('mutation-batch',totals);totals={added:0,removed:0,attributes:0,characters:0};}
   function start(){
     if(running)return;
     running=true;
@@ -69,28 +80,27 @@
         }else if(r.type==='attributes')attributes++;
         else characters++;
       }
-      if(added||removed||attributes||characters)record('mutation',{added,removed,attributes,characters});
+      if(added||removed||attributes||characters){for(const [k,v] of Object.entries({added,removed,attributes,characters})) totals[k]+=v;}
     });
     observer.observe(document.body,{subtree:true,childList:true,attributes:true,characterData:true});
     try{perf=new PerformanceObserver(list=>resources(list.getEntries()));perf.observe({type:'resource',buffered:false});}catch{record('resource-observer-unavailable');}
     document.addEventListener('visibilitychange',visibility);
     lastTick=performance.now();
-    timer=setInterval(()=>{const now=performance.now();record('heartbeat',{interval:Math.round(now-lastTick),visibility:document.visibilityState});lastTick=now;},5000);
+    timer=setInterval(()=>{flush();const now=performance.now();record('heartbeat',{interval:Math.round(now-lastTick),visibility:document.visibilityState});lastTick=now;},5000);
     record('start');snapshot();
   }
   function stop(){
     if(!running)return;
-    observer.disconnect();if(perf){resources(perf.takeRecords());perf.disconnect();perf=null;}
+    observer.disconnect();flush();if(perf){resources(perf.takeRecords());perf.disconnect();perf=null;}
     clearInterval(timer);document.removeEventListener('visibilitychange',visibility);
-    running=false; picking=null; record('stop');
+    running=false; cancel(); record('stop');persist();
   }
-  function pick(e){
-    if(!picking||own(e.target)||!(e.target instanceof Element))return;
-    e.preventDefault();e.stopImmediatePropagation();
-    record('element',{label:picking,element:describe(e.target)});picking=null;
-  }
+  function cancel(){picking=null;pending=null;if(overlay)overlay.style.display='none';if(feedback)feedback.textContent='Выбор отменён';}
+  function arm(){picking=select.value;pending=null;overlay.style.display='block';feedback.textContent='Наведи курсор на безопасный элемент и нажми Enter. Escape — отмена.';record('pick-armed',{label:picking});}
+  function hover(e){if(!picking)return;const el=document.elementFromPoint(e.clientX,e.clientY);if(!el||own(el)||el===overlay)return;pending=el;const r=el.getBoundingClientRect();Object.assign(overlay.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});}
+  function confirm(e){if(!picking||e.key!=='Enter'||!pending)return;e.preventDefault();e.stopImmediatePropagation();if(!pending.isConnected){cancel();return;}const label=picking;const element=describe(pending);picks[label]={session,element};record('element',{label,element});cancel();feedback.textContent='Сохранено: '+label+' ('+element.tag+'). Всего: '+Object.keys(picks).length;persist();if(select.selectedIndex<select.options.length-1)select.selectedIndex++;}
   function exportReport(){
-    const blob=new Blob([JSON.stringify({schema:1,version:'0.1.0',events},null,2)],{type:'application/json'});
+    flush();persist();const blob=new Blob([JSON.stringify({schema:2,version:'0.2.0',events,picks,dropped},null,2)],{type:'application/json'});
     const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='profi-inspector-report.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
   function mount(){
@@ -98,19 +108,20 @@
     host=document.createElement('div');host.style.cssText='position:fixed;bottom:12px;right:12px;z-index:2147483647';
     const root=host.attachShadow({mode:'open'});
     const panel=document.createElement('section');panel.style.cssText='background:#fff;color:#222;border:1px solid #888;padding:12px;width:250px;font:13px sans-serif;box-shadow:0 2px 12px #0003';
-    const heading=document.createElement('strong');heading.textContent='Profi Inspector 0.1';panel.append(heading);
-    status=document.createElement('p');status.textContent='Stopped';panel.append(status);
+    const heading=document.createElement('strong');heading.textContent='Profi Inspector 0.2';panel.append(heading);
+    status=document.createElement('p');status.textContent='Остановлено';panel.append(status);
     function button(label,fn){const b=document.createElement('button');b.type='button';b.textContent=label;b.style.cssText='display:block;width:100%;margin:5px 0;padding:5px';b.addEventListener('click',fn);panel.append(b);}
-    button('Start recording',start);button('Stop recording',stop);button('DOM snapshot',snapshot);
-    const select=document.createElement('select');for(const l of labels){const o=document.createElement('option');o.value=l;o.textContent=l;select.append(o);}panel.append(select);
-    button('Pick element (next click)',()=>{picking=select.value;status.textContent='Pick: '+picking;});
-    button('Cancel pick',()=>{picking=null;record('pick-cancel');});
+    button('Начать запись',start);button('Остановить запись',stop);button('Снимок DOM',snapshot);
+    select=document.createElement('select');for(const l of labels){const o=document.createElement('option');o.value=l;o.textContent=l;select.append(o);}panel.append(select);
+    feedback=document.createElement('p');feedback.textContent='Выбрано: '+Object.keys(picks).length;panel.append(feedback);
+    button('Выбрать элемент (наведение + Enter)',arm);
+    button('Отменить выбор',cancel);
     const marks=['switch-chat','open-section','scroll-history','incoming-test','outgoing-test','attachment-test','status-test','background-start','background-end'];
     const mark=document.createElement('select');for(const l of marks){const o=document.createElement('option');o.value=l;o.textContent=l;mark.append(o);}panel.append(mark);
-    button('Mark test action',()=>record('marker',{label:mark.value}));
-    button('Export JSON',exportReport);button('Clear report',()=>{events.length=0;record('clear');});
-    root.append(panel);document.body.append(host);document.addEventListener('click',pick,true);
-    document.addEventListener('keydown',e=>{if(e.key==='Escape')picking=null;},true);
+    button('Отметить действие',()=>record('marker',{label:mark.value}));
+    button('Экспорт JSON',exportReport);button('Очистить журнал',()=>{if(!window.confirm('Удалить журнал и выбранные элементы?'))return;events.length=0;for(const k of Object.keys(picks))delete picks[k];dropped=0;record('clear');persist();feedback.textContent='Журнал очищен';});
+    root.append(panel);document.body.append(host);overlay=document.createElement('div');overlay.style.cssText='display:none;position:fixed;pointer-events:none;z-index:2147483646;outline:3px solid #00aaff;background:#00aaff22;box-sizing:border-box';document.body.append(overlay);document.addEventListener('pointermove',hover,true);window.addEventListener('keydown',confirm,true);
+    document.addEventListener('keydown',e=>{if(e.key==='Escape')cancel();},true);
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mount,{once:true});else mount();
 })();
