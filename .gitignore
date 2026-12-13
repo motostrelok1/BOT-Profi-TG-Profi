@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.har
+*.log
+local-data/
+backups/
+secrets/
+coverage/
